@@ -1,0 +1,105 @@
+#!/bin/bash
+set -euo pipefail
+
+exec > >(tee /var/log/worker-bootstrap.log | logger -t worker-bootstrap -s 2>/dev/console) 2>&1
+
+systemctl stop ecs || true
+
+cat >/etc/ecs/ecs.config <<'ECS_CONFIG'
+ECS_CLUSTER=${cluster_name}
+ECS_ENABLE_TASK_IAM_ROLE=true
+ECS_ENABLE_TASK_IAM_ROLE_NETWORK_HOST=true
+ECS_INSTANCE_ATTRIBUTES={"worker-id":"${worker_id}"}
+ECS_CONFIG
+
+TOKEN=$(curl --fail --silent --show-error --request PUT \
+  --header 'X-aws-ec2-metadata-token-ttl-seconds: 21600' \
+  http://169.254.169.254/latest/api/token)
+INSTANCE_ID=$(curl --fail --silent --show-error \
+  --header "X-aws-ec2-metadata-token: $${TOKEN}" \
+  http://169.254.169.254/latest/meta-data/instance-id)
+
+for attempt in $(seq 1 60); do
+  if aws ec2 attach-volume \
+    --region '${region}' \
+    --volume-id '${volume_id}' \
+    --instance-id "$${INSTANCE_ID}" \
+    --device /dev/sdf; then
+    break
+  fi
+  if [ "$${attempt}" -eq 60 ]; then
+    echo 'Unable to attach the stable worker volume' >&2
+    exit 1
+  fi
+  sleep 5
+done
+
+VOLUME_SERIAL=$(printf '%s' '${volume_id}' | tr -d '-')
+DEVICE=''
+for attempt in $(seq 1 60); do
+  DEVICE=$(lsblk -ndo NAME,SERIAL | awk -v serial="$${VOLUME_SERIAL}" '$2 == serial {print "/dev/"$1; exit}')
+  if [ -n "$${DEVICE}" ]; then
+    break
+  fi
+  sleep 2
+done
+
+if [ -z "$${DEVICE}" ]; then
+  echo 'Attached EBS device did not appear' >&2
+  exit 1
+fi
+
+if ! blkid "$${DEVICE}"; then
+  mkfs.xfs "$${DEVICE}"
+fi
+
+mkdir -p /data
+VOLUME_UUID=$(blkid -s UUID -o value "$${DEVICE}")
+if ! grep -q "UUID=$${VOLUME_UUID}" /etc/fstab; then
+  echo "UUID=$${VOLUME_UUID} /data xfs defaults,nofail 0 2" >>/etc/fstab
+fi
+mount /data
+chown 1000:1000 /data
+chmod 0750 /data
+
+cat >/usr/local/bin/publish-worker-disk-metric <<'METRIC_SCRIPT'
+#!/bin/bash
+set -euo pipefail
+FREE_PERCENT=$(df --output=pcent /data | tail -1 | tr -dc '0-9')
+FREE_PERCENT=$((100 - FREE_PERCENT))
+aws cloudwatch put-metric-data \
+  --region '${region}' \
+  --namespace '${namespace}' \
+  --metric-name EBSFreePercent \
+  --dimensions WorkerId=${worker_id} \
+  --unit Percent \
+  --value "$${FREE_PERCENT}"
+METRIC_SCRIPT
+chmod 0755 /usr/local/bin/publish-worker-disk-metric
+
+cat >/etc/systemd/system/worker-disk-metric.service <<'METRIC_SERVICE'
+[Unit]
+Description=Publish torrent worker EBS free-space metric
+After=network-online.target data.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/publish-worker-disk-metric
+METRIC_SERVICE
+
+cat >/etc/systemd/system/worker-disk-metric.timer <<'METRIC_TIMER'
+[Unit]
+Description=Publish torrent worker EBS free-space metric every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=worker-disk-metric.service
+
+[Install]
+WantedBy=timers.target
+METRIC_TIMER
+
+systemctl daemon-reload
+systemctl enable --now worker-disk-metric.timer
+systemctl enable --now ecs

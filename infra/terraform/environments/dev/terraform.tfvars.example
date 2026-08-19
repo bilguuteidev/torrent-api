@@ -1,0 +1,26 @@
+# Regional and identity inputs. Account IDs and resource ARNs are discovered by
+# Terraform; do not copy them into configuration.
+aws_region       = "ap-northeast-1"
+github_owner     = "replace-with-github-owner"
+github_repository = "torrent-api"
+
+# Stage 1 permits one or two stable worker slots. Increasing this value creates
+# the additional target group and /v1/streams/worker-N/* rule together with the
+# worker's ASG, ECS service, and persistent gp3 volume.
+worker_count = 1
+
+# Set false for the first full apply. After images, secrets, and database
+# migrations are ready, switch to true and apply again.
+deploy_workloads = false
+
+# Public key only. Store the matching private key in the Secrets Manager
+# container emitted by cloudfront_signing_key_secret_arn, never in tfvars.
+cloudfront_public_key_pem = <<-EOT
+-----BEGIN PUBLIC KEY-----
+REPLACE_WITH_RSA_PUBLIC_KEY
+-----END PUBLIC KEY-----
+EOT
+
+# These bootstrap resources must already exist before enabling the backend.
+# terraform_state_bucket_name = "replace-with-precreated-state-bucket"
+# terraform_lock_table_name   = "torrent-media-platform-terraform-locks"
