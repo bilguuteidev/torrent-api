@@ -385,9 +385,13 @@ updated_at            timestamptz
 
 ### `torrent_jobs`
 
+A torrent job describes one swarm, not one playable file. A season pack holds
+many episodes, so one job can back many assets. The job therefore carries no
+foreign key to a single asset; `assets.info_hash` is the edge, and it is
+many-to-one.
+
 ```text
 info_hash             text primary key
-asset_id              UUID foreign key
 state                 queued | active | paused | seeding | complete | failed
 progress_bytes        bigint
 download_rate         bigint
@@ -417,11 +421,27 @@ created_at            timestamptz
 ### Required constraints
 
 - `torrent_jobs.info_hash` is unique.
+- `assets.info_hash` references `torrent_jobs.info_hash` and is many-to-one. One
+  job may back several assets; `(info_hash, selected_file_index)` is unique, so
+  two assets never claim the same file inside one torrent.
 - Only one nonterminal asset reservation exists for a media item and quality
   profile.
+- A job is only eligible for deletion or eviction when no asset still references
+  its info hash.
 - Worker lease acquisition is conditional on an absent or expired lease.
 - State changes use compare-and-set updates so stale workers cannot overwrite a
   newer owner.
+
+### Season packs
+
+A pack makes the job/asset distinction load-bearing rather than theoretical.
+Requesting `tv:1396:s01:e05` may resolve to a torrent that also contains
+episodes 1 through 10. The worker starts one job for the pack, selects only the
+matching file, and deprioritizes the rest. A later request for
+`tv:1396:s01:e06` finds the same info hash already active, creates a second
+asset against the same job, and raises the priority of that second file. No
+second download starts, and the two assets progress and are evicted
+independently.
 
 ## 12. Deduplication
 
@@ -567,6 +587,65 @@ The initial buffer should also prioritize container metadata. Some formats keep
 important indexes near the end of the file, so probing and container-aware
 startup behavior are necessary.
 
+### Worker-addressed stream routing
+
+Only the worker that owns an info hash can serve that asset's active stream. Its
+EBS volume holds the payload and its libtorrent session holds the piece state, so
+a Range request that lands on any other worker cannot be answered. This is a
+correctness constraint from the first deployment that runs more than one worker,
+not a scaling optimization.
+
+The signed stream token therefore carries the owning `worker_id`, and the ALB
+routes on it:
+
+- each torrent worker registers in its own target group;
+- an ALB listener rule forwards `/v1/streams/*` by a worker-identifying path
+  prefix or header derived from the token;
+- the Media API mints the stream URL only after reading the current owner from
+  `assets.worker_id`; and
+- if the lease has moved to another worker, the old URL fails closed and the
+  player re-reads its playback state to obtain a new one.
+
+A deployment may run exactly one torrent worker and skip the routing rules, but
+it must then enforce that limit explicitly. Silently scaling to two workers
+without addressed routing breaks roughly half of all active streams.
+
+### Byte-range integrity and the remux boundary
+
+The mapping above is only valid while the bytes the client requests are the same
+bytes that exist in the torrent file. Remuxing and transcoding rewrite the
+container, so a client byte offset no longer corresponds to any offset in the
+downloaded file, and the piece calculation in step 2 stops holding.
+
+Active streaming and transformed streaming are therefore two different origins,
+not two modes of one endpoint:
+
+| Delivery | Origin | Transformation | Range mapping |
+| --- | --- | --- | --- |
+| `active` | Torrent worker, EBS payload | None. Byte-exact passthrough. | Client offset equals file offset. |
+| `direct` | S3 via CloudFront | None. | Client offset equals object offset. |
+| `remux` | Transform worker, EBS derivative | Container rewritten, codecs untouched. | Client offset maps to the derivative, not the torrent. |
+| `transcode` | Transform worker, EBS derivative | Codecs re-encoded. | Client offset maps to the derivative, not the torrent. |
+
+The rules that follow from this:
+
+- **Only byte-exact deliveries may stream from an incomplete asset.** An active
+  torrent payload is served as `active` delivery and nothing else.
+- **Remux and transcode require a complete, hash-verified source file.** They
+  read a finished payload and write a derivative to the transcode cache. They
+  never read a partially downloaded file, because a container rewrite needs the
+  whole input index.
+- **A derivative is an independent Range origin.** Once written, it is served
+  like any other complete file. Its byte ranges have no relationship to piece
+  indexes.
+- **Delivery is chosen per playback and can change.** A playback that starts as
+  `active` may be superseded by a `remux` delivery after the asset completes.
+  The player follows the delivery named in its playback state rather than
+  assuming the first URL remains valid.
+
+This is why release selection matters more than it first appears: a release that
+cannot direct-play cannot be watched until it has fully downloaded.
+
 ### Direct play policy
 
 Selection uses the client's capabilities:
@@ -577,6 +656,30 @@ Selection uses the client's capabilities:
 
 This is an infrastructure decision as much as a media decision. A smaller HEVC
 file can cost more overall if every browser session requires live transcoding.
+
+#### Direct play is the exception, not the default
+
+Browsers play a narrow set of containers: fragmented MP4 with H.264/AAC, and
+WebM with VP9/VP8. They do not play Matroska. Most 1080p peer-sourced releases
+are x264 or x265 in an `.mkv` container, so a naive ranker that optimizes for
+seeders and size will select an unplayable file almost every time, and every
+playback will then wait for a complete download before it can be remuxed.
+
+Container compatibility is therefore a **ranking input, not a post-selection
+check**. The Search API scores container and codec compatibility against the
+caller's declared capabilities before size and seeder health, so a slightly
+larger compatible MP4 outranks a smaller incompatible MKV. Selection prefers, in
+order:
+
+1. MP4 or WebM with a compatible codec — plays directly, streams while
+   downloading;
+2. MKV with H.264/AAC — remuxable without re-encoding, but only after download
+   completes;
+3. anything requiring re-encoding — last resort, bounded by transcode capacity.
+
+The cost consequence is the reverse of the usual assumption: the ranker spends
+bytes to save CPU. Section 21's preference for direct play is achieved here, at
+selection time, not later by adding FFmpeg capacity.
 
 ## 16. Job Processing and Idempotency
 
@@ -773,6 +876,54 @@ s3_capacity            = retained_completed_assets × average_asset_size
 
 Load-test the worker's network and disk path before setting production limits.
 
+### Where concurrency actually binds
+
+Under load, most delivered bytes never touch an application server. Popular
+titles are downloaded once, promoted to S3, and served from CloudFront
+afterwards; the torrent worker only covers the cold-start window before
+promotion completes. This is the property that makes the platform scale, and it
+follows directly from the deduplication ordering in section 9.
+
+A useful shape for planning, using 1080p H.264 at roughly 8 Mbit/s per stream:
+
+| Path | Share of streams at scale | Binding resource | Notes |
+| --- | --- | --- | --- |
+| Completed asset via CloudFront | Majority | Edge capacity | No application server in the byte path. |
+| Active torrent via worker | Cold starts only | EBS throughput, then NIC | The only tier that needs worker capacity. |
+| Control plane | All sessions, tiny payloads | PostgreSQL round trips | Heartbeats dominate request count, not bytes. |
+
+Measured ceilings that matter more than application language choice:
+
+- **gp3 EBS delivers up to 1,000 MiB/s and 16,000 IOPS per volume.** At 8 Mbit/s
+  per stream that is about 1,000 concurrent active streams, and materially fewer
+  in practice because out-of-order piece writes contend with the random reads
+  produced by seeking viewers. Plan against a measured figure, not the headline
+  one. [AWS gp3 volume performance](https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html)
+- **Instance network bandwidth** is the next limit; 1,000 concurrent streams is
+  roughly 8 Gbit/s, so worker instance types must be selected for network
+  performance rather than CPU.
+- **Control-plane request volume is small.** Heartbeats at one per thirty seconds
+  are the largest contributor, and playback creation is a single indexed upsert.
+  The control plane is bound by database round trips, not compute.
+
+### Worker process model
+
+A torrent worker must run **exactly one application process per container**. The
+torrent session is in-process state and an info hash is owned by one session, so
+starting several worker processes behind one port silently breaks ownership:
+requests routed to a process without the handle cannot be served, and the
+failure looks like intermittent streaming rather than a configuration error.
+Scale workers by adding containers, never by adding processes inside one.
+
+For the same reason, the active Range path should hand verified byte ranges to
+the kernel rather than copying them through the application, so that per-stream
+throughput is governed by disk and network rather than by the request loop.
+
+If measurement later shows the active origin is the constraint, it is the one
+component worth reimplementing in a lower-level language: it is small, it has a
+narrow interface, and it is the only place where per-byte cost is on the request
+path. The control plane is not a candidate.
+
 ## 22. Scaling Stages
 
 ### Stage 1: production-shaped educational environment
@@ -781,7 +932,7 @@ Load-test the worker's network and disk path before setting production limits.
 - Two-AZ VPC
 - Two Media API Fargate tasks
 - Two Search API Fargate tasks
-- One or two EC2 torrent workers
+- One or two EC2 torrent workers, with worker-addressed stream routing
 - RDS PostgreSQL Multi-AZ
 - One SQS queue and DLQ
 - Private S3 plus CloudFront
@@ -792,7 +943,7 @@ Load-test the worker's network and disk path before setting production limits.
 - Add torrent workers and assign jobs by available disk/network capacity
 - Add a dedicated transcode worker pool
 - Add RDS Proxy only if connection pressure appears
-- Add worker-aware stream routing
+- Replace per-worker target groups with capacity-aware stream scheduling
 
 ### Stage 3: large deployment
 
