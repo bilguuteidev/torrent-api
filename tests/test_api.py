@@ -1,57 +1,36 @@
 import asyncio
-from collections.abc import Sequence
 
 import httpx
 import pytest
-
-from torrent_api import main
-from torrent_api.main import app, get_provider
-from torrent_api.models import TorrentCandidate
-
-
-class FakeProvider:
-    def __init__(
-        self,
-        candidates: Sequence[TorrentCandidate] = (),
-        links: dict[str, str | None] | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        self.candidates = list(candidates)
-        self.links = links or {}
-        self.error = error
-        self.resolved: list[str] = []
-
-    async def search(self, query: str, limit: int) -> list[TorrentCandidate]:
-        if self.error:
-            raise self.error
-        return self.candidates[:limit]
-
-    async def resolve(self, torrent_id: str) -> str | None:
-        self.resolved.append(torrent_id)
-        return self.links.get(torrent_id)
+from media_contracts import SearchRequest
+from search_api.config import Settings, get_settings
+from search_api.main import app, get_provider
+from search_api.provider import RawTorrent, StaticTorrentProvider
 
 
-class SlowProvider(FakeProvider):
-    async def search(self, query: str, limit: int) -> list[TorrentCandidate]:
+class SlowProvider(StaticTorrentProvider):
+    async def search(self, query: str, limit: int):
         await asyncio.sleep(1)
-        return []
+        return await super().search(query, limit)
 
 
-def item(
-    item_id: str,
-    filename: str,
-    size: str,
-    seeders: int,
-    magnet: str | None = None,
-) -> TorrentCandidate:
-    return TorrentCandidate(
-        id=item_id,
-        filename=filename,
+def torrent(
+    id: str,
+    release_name: str,
+    size: str = "2 GiB",
+    seeders: int = 50,
+    leechers: int = 3,
+    source: str | None = "example.test",
+    magnet_url: str | None = None,
+) -> RawTorrent:
+    return RawTorrent(
+        id=id,
+        release_name=release_name,
         size=size,
         seeders=seeders,
-        leechers=3,
-        source="example.test",
-        magnet_url=magnet,
+        leechers=leechers,
+        source=source,
+        magnet_url=magnet_url,
     )
 
 
@@ -63,85 +42,195 @@ async def client():
     app.dependency_overrides.clear()
 
 
+def override_settings(client_settings: Settings) -> None:
+    app.dependency_overrides[get_settings] = lambda: client_settings
+
+
 async def test_health(client: httpx.AsyncClient) -> None:
     response = await client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "service": "search-api"}
 
 
-async def test_returns_smallest_healthy_magnet(client: httpx.AsyncClient) -> None:
-    provider = FakeProvider(
-        candidates=[
-            item("large", "Movie.1080p.x264", "4 GB", 100, "magnet:?xt=large"),
-            item("small", "Movie.1080p.x265", "2 GB", 40),
-        ],
-        links={"small": "magnet:?xt=small"},
-    )
-    app.dependency_overrides[get_provider] = lambda: provider
-
-    response = await client.get("/v1/torrents/best", params={"query": "  Example   Movie "})
-
-    assert response.status_code == 200
-    assert response.json()["filename"] == "Movie.1080p.x265"
-    assert response.json()["magnet_url"] == "magnet:?xt=small"
-    assert provider.resolved == ["small"]
-
-
-async def test_skips_torrent_file_and_falls_back_to_720p(client: httpx.AsyncClient) -> None:
-    provider = FakeProvider(
-        candidates=[
-            item("no-magnet", "Movie.1080p", "1 GB", 50),
-            item("fallback", "Movie.720p", "700 MB", 60),
-        ],
-        links={
-            "no-magnet": "/tmp/movie.torrent",
-            "fallback": "magnet:?xt=fallback",
-        },
-    )
-    app.dependency_overrides[get_provider] = lambda: provider
-
-    response = await client.get("/v1/torrents/best", params={"query": "Example Movie"})
-
-    assert response.status_code == 200
-    assert response.json()["quality"] == "720p"
-    assert provider.resolved == ["no-magnet", "fallback"]
-
-
-async def test_returns_404_when_no_match_exists(client: httpx.AsyncClient) -> None:
-    app.dependency_overrides[get_provider] = lambda: FakeProvider()
-    response = await client.get("/v1/torrents/best", params={"query": "missing"})
-    assert response.status_code == 404
-
-
-async def test_returns_502_for_provider_failure(client: httpx.AsyncClient) -> None:
-    app.dependency_overrides[get_provider] = lambda: FakeProvider(error=RuntimeError("offline"))
-    response = await client.get("/v1/torrents/best", params={"query": "example"})
-    assert response.status_code == 502
-    assert response.json() == {"detail": "Torrent provider search failed"}
-
-
-async def test_returns_504_for_provider_timeout(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+async def test_search_returns_ranked_shortlist_with_resolved_magnet(
+    client: httpx.AsyncClient,
 ) -> None:
-    monkeypatch.setattr(main, "UPSTREAM_TIMEOUT_SECONDS", 0.01)
-    app.dependency_overrides[get_provider] = lambda: SlowProvider()
+    provider = StaticTorrentProvider(
+        candidates=[
+            torrent(
+                "mp4-direct",
+                "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4",
+                magnet_url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            torrent("mkv-remux", "Movie.2020.1080p.BluRay.x264.AAC-GROUP.mkv"),
+        ],
+        magnet_links={"mkv-remux": "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
 
-    response = await client.get("/v1/torrents/best", params={"query": "example"})
+    response = await client.post("/v1/search", json={"query": "example movie"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [c["release_name"] for c in body["candidates"]] == [
+        "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4",
+        "Movie.2020.1080p.BluRay.x264.AAC-GROUP.mkv",
+    ]
+    assert body["candidates"][0]["playback_mode"] == "direct_play"
+    assert body["candidates"][0]["magnet_url"].startswith("magnet:?")
+    # The mkv candidate's magnet wasn't inline, so it had to be resolved.
+    assert body["candidates"][1]["magnet_url"] == (
+        "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    )
+    assert provider.resolved == ["mkv-remux"]
+    assert body["rejected_count"] == 0
+    assert body["partial_sources"] == []
+
+
+async def test_search_rejects_low_quality_and_reports_count(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[torrent("cam", "Movie.2020.1080p.CAM.x264-GROUP.mp4")],
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
+
+    response = await client.post("/v1/search", json={"query": "movie"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["candidates"] == []
+    assert body["rejected_count"] == 1
+
+
+async def test_search_empty_result_without_failed_sources(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(candidates=[])
+    app.dependency_overrides[get_provider] = lambda: provider
+
+    response = await client.post("/v1/search", json={"query": "nonexistent movie"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["candidates"] == []
+    assert body["rejected_count"] == 0
+    assert body["partial_sources"] == []
+
+
+async def test_search_degraded_source_is_distinguishable_from_empty(
+    client: httpx.AsyncClient,
+) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[torrent("mp4-direct", "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4")],
+        failed_sources=["flaky-tracker"],
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
+
+    response = await client.post("/v1/search", json={"query": "movie"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["candidates"]) == 1
+    assert body["partial_sources"] == ["flaky-tracker"]
+
+
+async def test_search_returns_502_for_provider_failure(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(error=RuntimeError("offline"))
+    app.dependency_overrides[get_provider] = lambda: provider
+
+    response = await client.post("/v1/search", json={"query": "movie"})
+
+    assert response.status_code == 502
+
+
+async def test_search_returns_504_for_provider_timeout(client: httpx.AsyncClient) -> None:
+    app.dependency_overrides[get_provider] = lambda: SlowProvider(candidates=[])
+    override_settings(Settings(upstream_timeout_seconds=0.01))
+
+    response = await client.post("/v1/search", json={"query": "movie"})
 
     assert response.status_code == 504
-    assert response.json() == {"detail": "Torrent providers timed out"}
 
 
-async def test_validates_query_parameters(client: httpx.AsyncClient) -> None:
-    app.dependency_overrides[get_provider] = lambda: FakeProvider()
-    response = await client.get(
-        "/v1/torrents/best",
-        params={"query": "x", "quality": "4k", "min_seeders": -1},
+async def test_search_validates_request_body(client: httpx.AsyncClient) -> None:
+    app.dependency_overrides[get_provider] = lambda: StaticTorrentProvider(candidates=[])
+    response = await client.post("/v1/search", json={"query": "movie", "quality": "4k"})
+    assert response.status_code == 422
+
+
+async def test_search_rejects_blank_query(client: httpx.AsyncClient) -> None:
+    app.dependency_overrides[get_provider] = lambda: StaticTorrentProvider(candidates=[])
+    response = await client.post("/v1/search", json={"query": "   "})
+    assert response.status_code == 422
+
+
+async def test_search_excludes_configured_sources(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[
+            torrent("good", "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4", source="good-tracker"),
+            torrent("bad", "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4", source="bad-tracker"),
+        ]
     )
-    assert response.status_code == 422
+    app.dependency_overrides[get_provider] = lambda: provider
+    override_settings(Settings(exclude_sources=frozenset({"bad-tracker"})))
+
+    response = await client.post("/v1/search", json={"query": "movie"})
+
+    assert response.status_code == 200
+    sources = [c["source"] for c in response.json()["candidates"]]
+    assert sources == ["good-tracker"]
 
 
-async def test_rejects_whitespace_only_query(client: httpx.AsyncClient) -> None:
-    app.dependency_overrides[get_provider] = lambda: FakeProvider()
-    response = await client.get("/v1/torrents/best", params={"query": "   "})
-    assert response.status_code == 422
+async def test_search_without_include_links_omits_magnet_and_hash(
+    client: httpx.AsyncClient,
+) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[
+            torrent(
+                "mp4-direct",
+                "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4",
+                magnet_url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+        ]
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
+    override_settings(Settings(include_links=False))
+
+    response = await client.post("/v1/search", json={"query": "movie"})
+
+    assert response.status_code == 200
+    candidate = response.json()["candidates"][0]
+    assert candidate["magnet_url"] is None
+    assert candidate["info_hash"] is None
+
+
+async def test_search_enforces_default_min_seeders_floor(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[torrent("quiet", "Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.mp4", seeders=3)]
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
+    override_settings(Settings(default_min_seeders=10))
+
+    response = await client.post("/v1/search", json={"query": "movie", "min_seeders": 0})
+
+    body = response.json()
+    assert body["candidates"] == []
+    assert body["rejected_count"] == 1
+
+
+async def test_search_respects_limit(client: httpx.AsyncClient) -> None:
+    provider = StaticTorrentProvider(
+        candidates=[
+            torrent(f"c{i}", f"Movie.2020.1080p.WEB-DL.x264.AAC-GROUP.{i}.mp4", seeders=10 + i)
+            for i in range(5)
+        ]
+    )
+    app.dependency_overrides[get_provider] = lambda: provider
+
+    response = await client.post("/v1/search", json={"query": "movie", "limit": 2})
+
+    assert response.status_code == 200
+    assert len(response.json()["candidates"]) == 2
+
+
+def test_search_request_contract_defaults() -> None:
+    request = SearchRequest(query="movie")
+    assert request.min_seeders == 5
+    assert request.limit == 10
