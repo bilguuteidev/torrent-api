@@ -1,0 +1,142 @@
+@import "tailwindcss";
+
+/*
+ * Design language: a projection booth. Near-black layered surfaces so posters
+ * and video are the only saturated things on screen, one warm lamp-amber accent
+ * for anything interactive, and a serif display face for titles against a plain
+ * sans for everything functional. Dark is the only theme -- this is a video app,
+ * and a light surface next to a moving picture is a distraction, not a choice.
+ */
+@theme {
+  --color-void: #08080a;
+  --color-ink: #0e0e12;
+  --color-surface: #15151b;
+  --color-raised: #1d1d25;
+  --color-line: #292933;
+  --color-line-bright: #3a3a47;
+
+  --color-mute: #8a8a99;
+  --color-soft: #c2c2cf;
+  --color-bright: #f3f1ec;
+
+  --color-lamp: #f0b429;
+  --color-lamp-dim: #b8861c;
+  --color-lamp-wash: #2a2114;
+
+  --color-alert: #ff7a6b;
+  --color-alert-wash: #2c1614;
+
+  --font-display: ui-serif, Georgia, "Iowan Old Style", "Times New Roman", serif;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  --radius-panel: 0.75rem;
+
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background-color: var(--color-void);
+    color: var(--color-soft);
+    font-family: var(--font-sans);
+    /* A faint lamp glow from above so the page has a light source. */
+    background-image: radial-gradient(
+      120rem 40rem at 50% -14rem,
+      color-mix(in oklab, var(--color-lamp) 7%, transparent),
+      transparent 70%
+    );
+    background-repeat: no-repeat;
+    min-height: 100dvh;
+  }
+
+  h1,
+  h2,
+  h3 {
+    color: var(--color-bright);
+    font-family: var(--font-display);
+    font-weight: 400;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  /* One focus treatment everywhere, and it is always visible. */
+  :focus-visible {
+    outline: 2px solid var(--color-lamp);
+    outline-offset: 3px;
+    border-radius: 2px;
+  }
+
+  ::selection {
+    background-color: var(--color-lamp);
+    color: var(--color-void);
+  }
+}
+
+@layer components {
+  /* Small letter-spaced caps used for field labels and metadata keys. */
+  .eyebrow {
+    font-size: 0.6875rem;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--color-mute);
+  }
+
+  .panel {
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-panel);
+  }
+
+  /* The film-strip hairline that separates major page regions. */
+  .rule {
+    border-top: 1px solid var(--color-line);
+  }
+}
+
+@utility skip-link {
+  position: absolute;
+  left: 1rem;
+  top: -4rem;
+  z-index: 50;
+  background-color: var(--color-lamp);
+  color: var(--color-void);
+  font-weight: 600;
+  padding: 0.625rem 1rem;
+  border-radius: 0.5rem;
+  transition: top 150ms var(--ease-out-soft);
+
+  &:focus {
+    top: 1rem;
+  }
+}
+
+/*
+ * Respect the OS setting rather than treating motion as decoration that can be
+ * left on. Transitions become instant; nothing that conveys state is removed.
+ */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

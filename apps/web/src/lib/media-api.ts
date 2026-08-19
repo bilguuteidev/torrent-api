@@ -48,8 +48,8 @@ function serverBaseUrl(): string {
 export class MediaApiError extends Error {
   readonly status: number;
 
-  constructor(message: string, status: number) {
-    super(message);
+  constructor(message: string, status: number, options?: ErrorOptions) {
+    super(message, options);
     this.name = "MediaApiError";
     this.status = status;
   }
@@ -78,6 +78,7 @@ async function getJson<T>(path: string, { revalidate, tags }: GetOptions): Promi
     throw new MediaApiError(
       "The media API could not be reached. Check that the media-api service is running.",
       0,
+      { cause },
     );
   }
 
