@@ -1,0 +1,1 @@
+"""Smart torrent magnet API."""

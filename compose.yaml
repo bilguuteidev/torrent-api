@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      INCLUDE_LINKS: "true"
+      DEFAULT_MIN_SEEDERS: "5"
+      CANDIDATE_LIMIT: "50"
+      UPSTREAM_TIMEOUT_SECONDS: "30"
+    restart: unless-stopped
+
