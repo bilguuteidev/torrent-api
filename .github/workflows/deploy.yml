@@ -1,0 +1,536 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  AWS_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  build-scan-push:
+    name: Build, scan, and push ${{ matrix.service }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: media-api
+            dockerfile: services/media-api/Dockerfile
+            repository: ${{ vars.ECR_MEDIA_API_REPOSITORY }}
+          - service: search-api
+            dockerfile: services/search-api/Dockerfile
+            repository: ${{ vars.ECR_SEARCH_API_REPOSITORY }}
+          - service: torrent-worker
+            dockerfile: services/torrent-worker/Dockerfile
+            repository: ${{ vars.ECR_TORRENT_WORKER_REPOSITORY }}
+    steps:
+      - name: Validate deployment configuration
+        env:
+          ECR_REPOSITORY: ${{ matrix.repository }}
+        run: |
+          required_names=(AWS_REGION AWS_ACCOUNT_ID AWS_ROLE_ARN ECR_REPOSITORY)
+          for required_name in "${required_names[@]}"; do
+            if [[ -z "${!required_name:-}" ]]; then
+              echo "Missing required deployment variable: ${required_name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Check out deployed revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Assume AWS deployment role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
+        with:
+          mask-password: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build SHA-tagged image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          push: false
+          tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.repository }}:${{ github.sha }}
+          cache-from: type=gha,scope=deploy-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=deploy-${{ matrix.service }}
+
+      - name: Scan image before push
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.repository }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Push immutable image to ECR
+        env:
+          IMAGE_URI: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.repository }}:${{ github.sha }}
+        run: docker push "${IMAGE_URI}"
+
+  terraform-plan:
+    name: Terraform plan
+    needs: build-scan-push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_WORKING_DIRECTORY: ${{ vars.TF_WORKING_DIRECTORY }}
+    steps:
+      - name: Validate Terraform configuration
+        run: |
+          if [[ -z "${AWS_REGION:-}" || -z "${AWS_ROLE_ARN:-}" ]]; then
+            echo "AWS_REGION and AWS_DEPLOY_ROLE_ARN are required" >&2
+            exit 1
+          fi
+          if [[ -z "${TF_WORKING_DIRECTORY:-}" ]]; then
+            echo "TF_WORKING_DIRECTORY is required" >&2
+            exit 1
+          fi
+
+      - name: Check out deployed revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Assume read-only Terraform plan role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.13.0"
+          terraform_wrapper: false
+
+      - name: Initialize and validate Terraform
+        run: |
+          terraform -chdir="${TF_WORKING_DIRECTORY}" init -input=false
+          terraform -chdir="${TF_WORKING_DIRECTORY}" validate
+
+      - name: Create saved Terraform plan
+        run: |
+          terraform -chdir="${TF_WORKING_DIRECTORY}" plan \
+            -input=false \
+            -lock-timeout=5m \
+            -out=tfplan
+          terraform -chdir="${TF_WORKING_DIRECTORY}" show -no-color tfplan \
+            > "${TF_WORKING_DIRECTORY}/tfplan.txt"
+          terraform -chdir="${TF_WORKING_DIRECTORY}" show -json tfplan \
+            > "${TF_WORKING_DIRECTORY}/tfplan.json"
+
+      - name: Add non-sensitive plan overview to run summary
+        run: |
+          create_count=$(jq '[.resource_changes[]? | select(.change.actions == ["create"])] | length' "${TF_WORKING_DIRECTORY}/tfplan.json")
+          update_count=$(jq '[.resource_changes[]? | select(.change.actions == ["update"])] | length' "${TF_WORKING_DIRECTORY}/tfplan.json")
+          replace_count=$(jq '[.resource_changes[]? | select(.change.actions == ["delete", "create"] or .change.actions == ["create", "delete"])] | length' "${TF_WORKING_DIRECTORY}/tfplan.json")
+          delete_count=$(jq '[.resource_changes[]? | select(.change.actions == ["delete"])] | length' "${TF_WORKING_DIRECTORY}/tfplan.json")
+          {
+            echo "## Terraform plan for \`${GITHUB_SHA}\`"
+            echo
+            echo "| Action | Resources |"
+            echo "| --- | ---: |"
+            echo "| Create | ${create_count} |"
+            echo "| Update | ${update_count} |"
+            echo "| Replace | ${replace_count} |"
+            echo "| Delete | ${delete_count} |"
+            echo
+            echo "Download the **terraform-plan-${GITHUB_SHA}** artifact and review \`tfplan.txt\` before approving the production environment."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Remove machine-readable plan JSON
+        run: rm "${TF_WORKING_DIRECTORY}/tfplan.json"
+
+      - name: Upload saved plan for review and apply
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: terraform-plan-${{ github.sha }}
+          path: |
+            ${{ env.TF_WORKING_DIRECTORY }}/tfplan
+            ${{ env.TF_WORKING_DIRECTORY }}/tfplan.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  terraform-apply:
+    name: Approved Terraform apply
+    needs: terraform-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      TF_WORKING_DIRECTORY: ${{ vars.TF_WORKING_DIRECTORY }}
+    steps:
+      - name: Check out deployed revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download reviewed Terraform plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: terraform-plan-${{ github.sha }}
+          path: ${{ env.TF_WORKING_DIRECTORY }}
+
+      - name: Assume AWS deployment role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.13.0"
+          terraform_wrapper: false
+
+      - name: Apply reviewed plan
+        run: |
+          terraform -chdir="${TF_WORKING_DIRECTORY}" init -input=false
+          terraform -chdir="${TF_WORKING_DIRECTORY}" apply \
+            -input=false \
+            -lock-timeout=5m \
+            tfplan
+
+  migrate-database:
+    name: Run database migrations
+    needs: terraform-apply
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_MIGRATION_TASK_DEFINITION: ${{ vars.ECS_MIGRATION_TASK_DEFINITION }}
+      ECS_MIGRATION_SUBNET_IDS: ${{ vars.ECS_MIGRATION_SUBNET_IDS }}
+      ECS_MIGRATION_SECURITY_GROUP_IDS: ${{ vars.ECS_MIGRATION_SECURITY_GROUP_IDS }}
+      ECS_MIGRATION_CONTAINER: ${{ vars.ECS_MIGRATION_CONTAINER }}
+    steps:
+      - name: Validate migration configuration
+        run: |
+          required_names=(
+            AWS_REGION AWS_ROLE_ARN ECS_CLUSTER ECS_MIGRATION_TASK_DEFINITION
+            ECS_MIGRATION_SUBNET_IDS ECS_MIGRATION_SECURITY_GROUP_IDS
+            ECS_MIGRATION_CONTAINER
+          )
+          for required_name in "${required_names[@]}"; do
+            if [[ -z "${!required_name:-}" ]]; then
+              echo "Missing required migration variable: ${required_name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Assume AWS deployment role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Start one-off migration task
+        id: migration
+        run: |
+          subnet_json=$(jq -cn --arg value "${ECS_MIGRATION_SUBNET_IDS}" '$value | split(",") | map(gsub("^\\s+|\\s+$"; ""))')
+          security_group_json=$(jq -cn --arg value "${ECS_MIGRATION_SECURITY_GROUP_IDS}" '$value | split(",") | map(gsub("^\\s+|\\s+$"; ""))')
+          network_configuration=$(jq -cn \
+            --argjson subnets "${subnet_json}" \
+            --argjson security_groups "${security_group_json}" \
+            '{awsvpcConfiguration: {subnets: $subnets, securityGroups: $security_groups, assignPublicIp: "DISABLED"}}')
+
+          task_arn=$(aws ecs run-task \
+            --cluster "${ECS_CLUSTER}" \
+            --task-definition "${ECS_MIGRATION_TASK_DEFINITION}" \
+            --launch-type FARGATE \
+            --network-configuration "${network_configuration}" \
+            --count 1 \
+            --started-by "github-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+          if [[ -z "${task_arn}" || "${task_arn}" == "None" ]]; then
+            echo "ECS did not start the migration task" >&2
+            exit 1
+          fi
+          printf 'task_arn=%s\n' "${task_arn}" >> "${GITHUB_OUTPUT}"
+
+      - name: Wait for migration task and verify exit status
+        env:
+          TASK_ARN: ${{ steps.migration.outputs.task_arn }}
+        run: |
+          aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}"
+          exit_code=$(aws ecs describe-tasks \
+            --cluster "${ECS_CLUSTER}" \
+            --tasks "${TASK_ARN}" \
+            --query "tasks[0].containers[?name=='${ECS_MIGRATION_CONTAINER}'].exitCode | [0]" \
+            --output text)
+          if [[ "${exit_code}" != "0" ]]; then
+            echo "Migration task failed; inspect its CloudWatch logs using task ${TASK_ARN}" >&2
+            exit 1
+          fi
+
+  deploy-services:
+    name: Deploy ${{ matrix.service }}
+    needs: migrate-database
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: media-api
+            ecs-service: ${{ vars.ECS_MEDIA_API_SERVICE }}
+            container: media-api
+            repository: ${{ vars.ECR_MEDIA_API_REPOSITORY }}
+            minimum-healthy-percent: 100
+            maximum-percent: 200
+          - service: search-api
+            ecs-service: ${{ vars.ECS_SEARCH_API_SERVICE }}
+            container: search-api
+            repository: ${{ vars.ECR_SEARCH_API_REPOSITORY }}
+            minimum-healthy-percent: 100
+            maximum-percent: 200
+          - service: torrent-worker
+            ecs-service: ${{ vars.ECS_TORRENT_WORKER_SERVICE }}
+            container: torrent-worker
+            repository: ${{ vars.ECR_TORRENT_WORKER_REPOSITORY }}
+            minimum-healthy-percent: 0
+            maximum-percent: 100
+    env:
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ matrix.ecs-service }}
+      ECS_CONTAINER: ${{ matrix.container }}
+      ECR_REPOSITORY: ${{ matrix.repository }}
+      ECS_HEALTH_CHECK_GRACE_SECONDS: ${{ vars.ECS_HEALTH_CHECK_GRACE_SECONDS }}
+    steps:
+      - name: Validate ECS deployment configuration
+        run: |
+          required_names=(
+            AWS_REGION AWS_ACCOUNT_ID AWS_ROLE_ARN ECS_CLUSTER ECS_SERVICE
+            ECS_CONTAINER ECR_REPOSITORY
+          )
+          for required_name in "${required_names[@]}"; do
+            if [[ -z "${!required_name:-}" ]]; then
+              echo "Missing required ECS variable: ${required_name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Assume AWS deployment role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Register SHA-pinned task definition
+        id: task-definition
+        env:
+          IMAGE_URI: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.repository }}:${{ github.sha }}
+        run: |
+          current_task_definition=$(aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+          if [[ -z "${current_task_definition}" || "${current_task_definition}" == "None" ]]; then
+            echo "Unable to resolve current task definition for ${ECS_SERVICE}" >&2
+            exit 1
+          fi
+
+          aws ecs describe-task-definition \
+            --task-definition "${current_task_definition}" \
+            --query taskDefinition \
+            > current-task-definition.json
+          jq -e --arg container "${ECS_CONTAINER}" \
+            '.containerDefinitions | any(.name == $container)' \
+            current-task-definition.json >/dev/null
+          jq --arg container "${ECS_CONTAINER}" --arg image "${IMAGE_URI}" '
+            .containerDefinitions |= map(
+              if .name == $container then .image = $image else . end
+            )
+            | del(
+                .taskDefinitionArn,
+                .revision,
+                .status,
+                .requiresAttributes,
+                .compatibilities,
+                .registeredAt,
+                .registeredBy
+              )
+          ' current-task-definition.json > next-task-definition.json
+
+          new_task_definition=$(aws ecs register-task-definition \
+            --cli-input-json file://next-task-definition.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          printf 'arn=%s\n' "${new_task_definition}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy with circuit-breaker rollback
+        env:
+          TASK_DEFINITION_ARN: ${{ steps.task-definition.outputs.arn }}
+          MINIMUM_HEALTHY_PERCENT: ${{ matrix.minimum-healthy-percent }}
+          MAXIMUM_PERCENT: ${{ matrix.maximum-percent }}
+        run: |
+          grace_period="${ECS_HEALTH_CHECK_GRACE_SECONDS:-120}"
+          deployment_configuration=$(jq -cn \
+            --argjson minimum "${MINIMUM_HEALTHY_PERCENT}" \
+            --argjson maximum "${MAXIMUM_PERCENT}" \
+            '{deploymentCircuitBreaker: {enable: true, rollback: true}, minimumHealthyPercent: $minimum, maximumPercent: $maximum}')
+          aws ecs update-service \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_SERVICE}" \
+            --task-definition "${TASK_DEFINITION_ARN}" \
+            --deployment-configuration "${deployment_configuration}" \
+            --health-check-grace-period-seconds "${grace_period}" \
+            --force-new-deployment \
+            --query 'service.serviceArn' \
+            --output text >/dev/null
+
+          aws ecs wait services-stable \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}"
+          rollout_state=$(aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query 'services[0].deployments[?status==`PRIMARY`].rolloutState | [0]' \
+            --output text)
+          if [[ "${rollout_state}" != "COMPLETED" ]]; then
+            echo "ECS rollout did not complete; circuit-breaker rollback is enabled" >&2
+            exit 1
+          fi
+
+  smoke-tests:
+    name: Production smoke tests
+    needs: deploy-services
+    runs-on: [self-hosted, linux, smoke-tests]
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: none
+    env:
+      MEDIA_API_URL: ${{ vars.MEDIA_API_URL }}
+      SEARCH_API_URL: ${{ vars.SEARCH_API_URL }}
+      TORRENT_WORKER_URL: ${{ vars.TORRENT_WORKER_URL }}
+      SMOKE_CATALOG_QUERY: ${{ vars.SMOKE_CATALOG_QUERY }}
+      SMOKE_PLAYBACK_REQUEST_JSON: ${{ secrets.SMOKE_PLAYBACK_REQUEST_JSON }}
+      SMOKE_AUTHORIZATION: ${{ secrets.SMOKE_AUTHORIZATION }}
+    steps:
+      - name: Exercise health, catalog, playback, and Range endpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          required_names=(
+            MEDIA_API_URL SEARCH_API_URL TORRENT_WORKER_URL
+            SMOKE_PLAYBACK_REQUEST_JSON
+          )
+          for required_name in "${required_names[@]}"; do
+            if [[ -z "${!required_name:-}" ]]; then
+              echo "Missing required smoke-test variable: ${required_name}" >&2
+              exit 1
+            fi
+          done
+
+          printf '::add-mask::%s\n' "${SMOKE_PLAYBACK_REQUEST_JSON}"
+          if [[ -n "${SMOKE_AUTHORIZATION:-}" ]]; then
+            printf '::add-mask::%s\n' "${SMOKE_AUTHORIZATION}"
+          fi
+
+          response_file=$(mktemp)
+          range_body=$(mktemp)
+          range_headers=$(mktemp)
+          trap 'rm -f "${response_file}" "${range_body}" "${range_headers}"' EXIT
+
+          curl --silent --fail --output /dev/null "${MEDIA_API_URL%/}/health"
+          curl --silent --fail --output /dev/null "${SEARCH_API_URL%/}/health"
+          curl --silent --fail --output /dev/null "${TORRENT_WORKER_URL%/}/health"
+
+          catalog_query="${SMOKE_CATALOG_QUERY:-Big Buck Bunny}"
+          curl --silent --fail --output /dev/null --get \
+            --data-urlencode "query=${catalog_query}" \
+            "${MEDIA_API_URL%/}/v1/catalog/search"
+
+          auth_headers=()
+          if [[ -n "${SMOKE_AUTHORIZATION:-}" ]]; then
+            auth_headers=(-H "Authorization: ${SMOKE_AUTHORIZATION}")
+          fi
+          curl --silent --fail --output "${response_file}" \
+            "${auth_headers[@]}" \
+            -H 'Content-Type: application/json' \
+            --data-binary "${SMOKE_PLAYBACK_REQUEST_JSON}" \
+            "${MEDIA_API_URL%/}/v1/playbacks"
+
+          playback_id=$(jq -er '.playback_id' "${response_file}")
+          stream_url=$(jq -er '.stream_url // empty' "${response_file}" 2>/dev/null || true)
+          for _ in {1..30}; do
+            [[ -z "${stream_url}" ]] || break
+            sleep 5
+            curl --silent --fail --output "${response_file}" \
+              "${auth_headers[@]}" \
+              "${MEDIA_API_URL%/}/v1/playbacks/${playback_id}"
+            stream_url=$(jq -er '.stream_url // empty' "${response_file}" 2>/dev/null || true)
+          done
+          if [[ -z "${stream_url}" ]]; then
+            echo "Playback did not expose a stream URL within the smoke-test window" >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "${stream_url}"
+
+          http_status=$(curl --silent \
+            --output "${range_body}" \
+            --dump-header "${range_headers}" \
+            --range 0-1 \
+            --write-out '%{http_code}' \
+            "${stream_url}")
+          if [[ "${http_status}" != "206" ]]; then
+            echo "Range smoke test expected HTTP 206 but received ${http_status}" >&2
+            exit 1
+          fi
+          content_range=$(tr -d '\r' < "${range_headers}" \
+            | awk 'tolower($1) == "content-range:" {$1=""; sub(/^[[:space:]]+/, ""); print; exit}')
+          if [[ ! "${content_range}" =~ ^bytes\ 0-1/[0-9]+$ ]]; then
+            echo "Range smoke test returned an invalid Content-Range header" >&2
+            exit 1
+          fi

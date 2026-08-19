@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+
+jobs:
+  lint-and-test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install development dependencies without libtorrent
+        run: |
+          python -m pip install -e '.[dev]'
+          python -m pip install 'pytest-cov>=6,<8'
+          if python -m pip show libtorrent >/dev/null 2>&1; then
+            echo "libtorrent must not be installed in CI" >&2
+            exit 1
+          fi
+
+      - name: Lint
+        run: python -m ruff check .
+
+      - name: Check formatting
+        run: python -m ruff format --check .
+
+      - name: Assert live-service credentials are absent
+        run: |
+          credential_names=(
+            TMDB_BEARER_TOKEN
+            TMDB_API_KEY
+            TORRENT_SEARCH_API_KEY
+            AWS_ACCESS_KEY_ID
+            AWS_SECRET_ACCESS_KEY
+            AWS_SESSION_TOKEN
+          )
+          for credential_name in "${credential_names[@]}"; do
+            if [[ -n "${!credential_name:-}" ]]; then
+              echo "Forbidden live-service credential is set: ${credential_name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run tests with fake torrent backend and blocked outbound HTTP
+        env:
+          TORRENT_BACKEND: fake
+          TMDB_BEARER_TOKEN: ""
+          TMDB_API_KEY: ""
+          TORRENT_SEARCH_API_KEY: ""
+          AWS_ACCESS_KEY_ID: ""
+          AWS_SECRET_ACCESS_KEY: ""
+          AWS_SESSION_TOKEN: ""
+          AWS_EC2_METADATA_DISABLED: "true"
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          ALL_PROXY: http://127.0.0.1:9
+          NO_PROXY: localhost,127.0.0.1,test
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+          all_proxy: http://127.0.0.1:9
+          no_proxy: localhost,127.0.0.1,test
+        run: python -m pytest -q --cov=media_contracts --cov=media_api --cov=search_api --cov=torrent_worker --cov-report=term-missing
+
+  stack-and-schema:
+    name: Compose and PostgreSQL schema
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: media
+          POSTGRES_USER: media
+          POSTGRES_PASSWORD: media
+        options: >-
+          --health-cmd "pg_isready -U media -d media"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Apply initial migration
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker cp migrations/0001_init.sql "${POSTGRES_CONTAINER}:/tmp/0001_init.sql"
+          docker exec "${POSTGRES_CONTAINER}" \
+            psql -v ON_ERROR_STOP=1 -U media -d media -f /tmp/0001_init.sql
+
+      - name: Assert tables and partial indexes
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          expected_tables=(
+            media_items torrent_jobs assets playback_sessions
+            outbox job_queue job_queue_dlq
+          )
+          for table_name in "${expected_tables[@]}"; do
+            docker exec "${POSTGRES_CONTAINER}" psql -U media -d media -Atqc \
+              "SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '${table_name}'" \
+              | grep -qx 1
+          done
+
+          expected_partial_indexes=(
+            media_items_movie_identity
+            media_items_episode_identity
+            torrent_jobs_claimable
+            assets_one_live_reservation
+            assets_unique_file_in_torrent
+            assets_eviction_order
+            playback_sessions_by_asset
+            outbox_unpublished
+          )
+          for index_name in "${expected_partial_indexes[@]}"; do
+            docker exec "${POSTGRES_CONTAINER}" psql -U media -d media -Atqc \
+              "SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = '${index_name}' AND indexdef LIKE '% WHERE %'" \
+              | grep -qx 1
+          done
+
+      - name: Assert live asset reservation deduplication
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          media_item_id="$({
+            docker exec "${POSTGRES_CONTAINER}" psql -U media -d media -Atqc \
+              "INSERT INTO media_items (media_type, tmdb_id, media_key, title) VALUES ('movie', 1, 'movie:1', 'CI fixture') RETURNING id"
+          } | head -n 1)"
+          docker exec "${POSTGRES_CONTAINER}" psql -v ON_ERROR_STOP=1 -U media -d media -c \
+            "INSERT INTO assets (media_item_id, quality_profile, state) VALUES ('${media_item_id}', '1080p-direct', 'reserved')"
+
+          if docker exec "${POSTGRES_CONTAINER}" psql -v ON_ERROR_STOP=1 -U media -d media -c \
+            "INSERT INTO assets (media_item_id, quality_profile, state) VALUES ('${media_item_id}', '1080p-direct', 'downloading')"; then
+            echo "assets_one_live_reservation accepted a duplicate live asset" >&2
+            exit 1
+          fi
+
+          docker exec "${POSTGRES_CONTAINER}" psql -v ON_ERROR_STOP=1 -U media -d media -c \
+            "UPDATE assets SET state = 'failed' WHERE media_item_id = '${media_item_id}'"
+          docker exec "${POSTGRES_CONTAINER}" psql -v ON_ERROR_STOP=1 -U media -d media -c \
+            "INSERT INTO assets (media_item_id, quality_profile, state) VALUES ('${media_item_id}', '1080p-direct', 'reserved')"
+
+  build-images:
+    name: Build ${{ matrix.service }} image
+    needs: [lint-and-test, stack-and-schema]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: media-api
+            dockerfile: services/media-api/Dockerfile
+          - service: search-api
+            dockerfile: services/search-api/Dockerfile
+          - service: torrent-worker
+            dockerfile: services/torrent-worker/Dockerfile
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build immutable image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: local/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=ci-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.service }}
