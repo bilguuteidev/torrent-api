@@ -3,36 +3,57 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "torrent-magnet-api"
-version = "0.1.0"
-description = "A small API that selects a healthy, compact torrent magnet"
+name = "media-platform"
+version = "0.2.0"
+description = "Educational media platform: TMDB catalog, ranked torrent discovery, streaming while downloading"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    "asyncpg>=0.30,<1",
     "fastapi>=0.116,<1",
-    "torrent-search-mcp>=2.3.3,<3",
+    "httpx>=0.28,<1",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.5,<3",
     "uvicorn[standard]>=0.35,<1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.28,<1",
     "pytest>=8,<10",
     "pytest-asyncio>=1,<2",
     "ruff>=0.12,<1",
 ]
+search = [
+    # Only the search API talks to torrent index sources. Its dependency chain is
+    # large, so it is kept out of the media-api and worker images.
+    "torrent-search-mcp>=2.3.3,<3",
+]
+worker = [
+    "libtorrent>=2.0,<3",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["torrent_api"]
+packages = [
+    "packages/contracts/media_contracts",
+    "services/media-api/media_api",
+    "services/search-api/search_api",
+    "services/torrent-worker/torrent_worker",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-pythonpath = ["."]
+pythonpath = [
+    "packages/contracts",
+    "services/media-api",
+    "services/search-api",
+    "services/torrent-worker",
+]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+exclude = [".venv"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]

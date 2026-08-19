@@ -5,3 +5,12 @@ __pycache__/
 .ruff_cache/
 torrents/
 
+# Secrets. Never commit a real token; .env.example carries the shape instead.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local torrent payloads and worker state
+data/

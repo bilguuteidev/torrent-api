@@ -1,8 +1,13 @@
 .git
-.pytest_cache
-.ruff_cache
 .venv
 __pycache__
 *.pyc
+.pytest_cache
+.ruff_cache
+data/
 tests
 
+# Exclude markdown docs from build context, but keep README.md: pyproject.toml
+# declares it as the package readme, so hatchling needs it present to build.
+*.md
+!README.md
