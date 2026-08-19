@@ -1,72 +1,105 @@
-# Smart Torrent Magnet API
+# Media Platform
 
-A small FastAPI service that searches through `torrent-search-mcp`, prefers a
-healthy 1080p release, chooses the smallest healthy file, and returns its magnet
-URL. If no usable 1080p magnet exists, it falls back to 720p.
+An educational, production-shaped media platform: search TMDB metadata for a
+movie or series, find a compatible torrent source, and start watching while
+it downloads. Previously downloaded assets are reused instead of downloaded
+again.
 
-Use this service only to locate content you are legally allowed to access.
+**Use this project only with public-domain, openly licensed, or otherwise
+authorized content.** It does not implement DRM bypassing or access-control
+circumvention, and it must not be pointed at unauthorized media. See
+[`AGENTS.md`](AGENTS.md) for the full statement of scope and invariants.
 
-## Run with Docker
+## Architecture
 
-```bash I What's that say?
+```mermaid
+flowchart LR
+    User[Browser Player] -->|"/v1/catalog, /v1/playbacks"| Media[media-api :8000]
+    User -->|"Range GET on stream_url"| Worker[torrent-worker :8002]
+
+    Media --> TMDB[TMDB API]
+    Media --> Search[search-api :8001<br/>internal only]
+    Media --> DB[(postgres :5432)]
+    Media --> Worker
+
+    Search --> Sources[Torrent index sources]
+    Worker --> Peers[BitTorrent peers]
+    Worker --> DB
+    Worker -->|"gp3 EBS in prod, named volume locally"| Data[(/data)]
+```
+
+- **`media-api`** is the only service the browser talks to. It resolves TMDB
+  metadata, orchestrates playback (finding or starting a compatible asset),
+  and mints stream URLs. It never exposes a magnet URL, info hash, filesystem
+  path, or worker ID to the browser.
+- **`search-api`** is internal-only: it ranks torrent releases for `media-api`
+  and is never called by the player.
+- **`torrent-worker`** owns the BitTorrent session and serves `GET
+  /v1/streams/{playback_id}` with HTTP Range support, streaming
+  hash-verified bytes as pieces arrive.
+- **`player`** (`apps/player/`) is a static, framework-free browser app:
+  search, pick a movie or an episode, and play it back with live download
+  progress.
+- **`postgres`** is the catalog ledger: it decides whether an asset or active
+  job already exists, so concurrent requests for the same title attach to one
+  download instead of starting duplicates.
+
+Read [`SYSTEM_DESIGN.md`](SYSTEM_DESIGN.md) for the full target architecture
+(including the AWS deployment shape), and [`AGENTS.md`](AGENTS.md) for the
+repository's development standards and architectural invariants.
+
+## Quick start
+
+```bash
+cp .env.example .env
+# Edit .env and set TMDB_BEARER_TOKEN to a TMDB API bearer token.
+
 docker compose up --build
 ```
 
-Open the interactive API documentation at <http://localhost:8000/docs>.
+Then open the player at <http://localhost:8080> and the media API's docs at
+<http://localhost:8000/docs>.
 
-## API
+By default `TORRENT_BACKEND=fake` (see `.env.example`). This runs the torrent
+worker against a deterministic in-process simulation rather than a real
+BitTorrent session — no real libtorrent install and no real peers are
+required to bring the whole stack up and exercise it end to end. Set
+`TORRENT_BACKEND=libtorrent` only on a machine with a working `libtorrent`
+wheel for the `worker` extra; see
+[`docs/decisions/0001-fake-torrent-backend.md`](docs/decisions/0001-fake-torrent-backend.md)
+for why the fake backend exists and is the default.
 
-```bash
-curl --get 'http://localhost:8000/v1/torrents/best' \
-  --data-urlencode 'query=example movie' \
-  --data-urlencode 'quality=1080p' \
-  --data-urlencode 'min_seeders=5'
-```
+## Services and ports
 
-Example response:
+| Service         | Port | Purpose                                            |
+| --------------- | ---- | --------------------------------------------------- |
+| `player`        | 8080 | Static browser app (nginx), served read-only        |
+| `media-api`     | 8000 | Public catalog + playback orchestration API         |
+| `search-api`    | 8001 | Internal torrent-search ranking API                 |
+| `torrent-worker`| 8002 | BitTorrent session + Range streaming origin         |
+| `postgres`      | 5432 | Catalog ledger (database `media`, user `media`)     |
 
-```json
-{
-  "query": "example movie",
-  "filename": "Example.Movie.1080p.x265",
-  "quality": "1080p",
-  "size": "1.8 GB",
-  "size_bytes": 1932735283,
-  "seeders": 84,
-  "leechers": 3,
-  "source": "example.test",
-  "magnet_url": "magnet:?xt=urn:btih:..."
-}
-```
-
-Query parameters:
-
-- `query` is required.
-- `quality` is `1080p` by default and can be set to `720p`.
-- `min_seeders` defaults to `5`.
-- `max_size_mb` is an optional strict size limit. Without it, smaller size is a
-  preference rather than a hard cutoff.
-
-Health check: `GET /health`.
-
-## Local development
-
-Python 3.12+ is required.
+## Running tests and checks
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e '.[dev]'
-pytest
-uvicorn torrent_api.main:app --reload
+scripts/dev.sh test    # pytest -q
+scripts/dev.sh lint    # ruff check . && ruff format --check .
+docker compose config --quiet
 ```
 
-Environment variables:
+`scripts/dev.sh` also wraps the stack itself:
 
-- `DEFAULT_MIN_SEEDERS` (default `5`)
-- `CANDIDATE_LIMIT` (default `50`)
-- `UPSTREAM_TIMEOUT_SECONDS` (default `30`)
-- `EXCLUDE_SOURCES` (forwarded to `torrent-search-mcp`)
-- `INCLUDE_LINKS` (set to `true` in Docker)
+```bash
+scripts/dev.sh up      # docker compose up --build
+scripts/dev.sh down    # docker compose down
+scripts/dev.sh logs    # docker compose logs -f
+```
 
-The service is unauthenticated and is intended for a trusted private network.
+## Further reading
+
+- [`SYSTEM_DESIGN.md`](SYSTEM_DESIGN.md) — full target architecture, database
+  model, playback flow, storage lifecycle, and AWS deployment design.
+- [`AGENTS.md`](AGENTS.md) — repository purpose, architectural invariants,
+  development standards, and definition of done.
+- [`docs/decisions/`](docs/decisions/) — architecture decision records for
+  irreversible or otherwise notable choices.

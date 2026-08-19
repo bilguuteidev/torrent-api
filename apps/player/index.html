@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Media Player</title>
+  <meta name="description" content="Browser player for the educational media platform: search TMDB metadata and watch authorized, openly licensed content." />
+  <link rel="stylesheet" href="styles.css" />
+  <script>
+    // The same static files are served from compose (nginx on :8080) and from
+    // CloudFront in a real deployment. The API origin is the only thing that
+    // differs between those two, so it is the one piece of config injected
+    // here rather than baked into app.js.
+    window.MEDIA_API_BASE = window.MEDIA_API_BASE || "http://localhost:8000";
+  </script>
+</head>
+<body>
+  <noscript>
+    <p style="padding: 1rem; font-family: sans-serif;">
+      This player requires JavaScript to search the catalog and start playback.
+    </p>
+  </noscript>
+
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="app-header">
+    <h1 class="app-title">Media Player</h1>
+    <p class="app-subtitle">Public-domain and openly licensed content only.</p>
+  </header>
+
+  <main id="main">
+    <!-- Search screen -->
+    <section id="screen-search" class="screen" aria-labelledby="search-heading">
+      <h2 id="search-heading" class="visually-hidden">Search the catalog</h2>
+      <form id="search-form" class="search-form" role="search">
+        <label for="search-input" class="search-label">Search movies and series</label>
+        <div class="search-row">
+          <input
+            id="search-input"
+            name="query"
+            type="search"
+            autocomplete="off"
+            placeholder="e.g. Sintel, Big Buck Bunny…"
+            required
+          />
+          <button type="submit" id="search-submit">Search</button>
+        </div>
+      </form>
+
+      <div id="search-status" class="status-region" role="status" aria-live="polite"></div>
+
+      <ul id="search-results" class="results-grid" aria-label="Search results"></ul>
+    </section>
+
+    <!-- Detail screen -->
+    <section id="screen-detail" class="screen" hidden aria-labelledby="detail-heading">
+      <button type="button" class="back-button" data-nav="search">&larr; Back to search</button>
+
+      <div id="detail-content" class="detail-content">
+        <h2 id="detail-heading" class="visually-hidden">Title details</h2>
+      </div>
+
+      <div id="detail-status" class="status-region" role="status" aria-live="polite"></div>
+    </section>
+
+    <!-- Playback screen -->
+    <section id="screen-playback" class="screen" hidden aria-labelledby="playback-heading">
+      <button type="button" class="back-button" data-nav="detail">&larr; Back to details</button>
+
+      <h2 id="playback-heading" class="visually-hidden">Now playing</h2>
+
+      <div class="video-wrap">
+        <video id="video" controls playsinline aria-label="Media playback"></video>
+      </div>
+
+      <div id="playback-status" class="status-region" role="status" aria-live="polite"></div>
+
+      <div id="playback-progress" class="progress-panel" hidden>
+        <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+             aria-valuenow="0" aria-labelledby="progress-label" id="progress-bar">
+          <div class="progress-bar-fill" id="progress-bar-fill"></div>
+        </div>
+        <p id="progress-label" class="progress-label"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <p id="attribution" class="attribution"></p>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

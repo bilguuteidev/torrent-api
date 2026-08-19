@@ -1,12 +1,132 @@
+# Local development stack for the media platform.
+#
+# Copy .env.example to .env and fill in TMDB_BEARER_TOKEN before running
+# `docker compose up --build`. Every ${VAR:-default} below is substituted
+# from that root .env file (docker compose loads it automatically); the
+# defaults match .env.example so the stack still starts if .env is missing,
+# just without a working TMDB integration.
+#
+# Each application service builds from the repo root so its Dockerfile can
+# reach packages/contracts, which every service depends on.
+
 services:
-  api:
-    build: .
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: media
+      POSTGRES_USER: media
+      POSTGRES_PASSWORD: media
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U media -d media"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  media-api:
+    build:
+      context: .
+      dockerfile: services/media-api/Dockerfile
     ports:
       - "8000:8000"
     environment:
-      INCLUDE_LINKS: "true"
-      DEFAULT_MIN_SEEDERS: "5"
-      CANDIDATE_LIMIT: "50"
-      UPSTREAM_TIMEOUT_SECONDS: "30"
+      TMDB_BEARER_TOKEN: ${TMDB_BEARER_TOKEN:-}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://media:media@postgres:5432/media}
+      SEARCH_API_URL: ${SEARCH_API_URL:-http://search-api:8001}
+      WORKER_BASE_URL: ${WORKER_BASE_URL:-http://torrent-worker:8002}
+      STREAM_TOKEN_SECRET: ${STREAM_TOKEN_SECRET:-change-me-in-any-real-deployment}
+      PLAYBACK_TTL_SECONDS: ${PLAYBACK_TTL_SECONDS:-14400}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      search-api:
+        condition: service_started
+      torrent-worker:
+        condition: service_started
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)\" || exit 1"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
 
+  search-api:
+    build:
+      context: .
+      dockerfile: services/search-api/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      DEFAULT_MIN_SEEDERS: ${DEFAULT_MIN_SEEDERS:-5}
+      CANDIDATE_LIMIT: ${CANDIDATE_LIMIT:-50}
+      UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-30}
+      EXCLUDE_SOURCES: ${EXCLUDE_SOURCES:-}
+      INCLUDE_LINKS: ${INCLUDE_LINKS:-true}
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)\" || exit 1"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    # Internal only: no other service in this stack talks to search-api
+    # except media-api, and the player must never reach it directly.
+
+  torrent-worker:
+    build:
+      context: .
+      dockerfile: services/torrent-worker/Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      WORKER_ID: ${WORKER_ID:-worker-1}
+      DATA_ROOT: ${DATA_ROOT:-/data}
+      TORRENT_BACKEND: ${TORRENT_BACKEND:-fake}
+      MAX_DOWNLOAD_RATE: ${MAX_DOWNLOAD_RATE:-0}
+      LEASE_SECONDS: ${LEASE_SECONDS:-60}
+      # The worker reads job state and claims leases directly, and verifies the
+      # stream tokens minted by the media API, so it needs both of these.
+      DATABASE_URL: ${DATABASE_URL:-postgresql://media:media@postgres:5432/media}
+      STREAM_TOKEN_SECRET: ${STREAM_TOKEN_SECRET:-change-me-in-any-real-deployment}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - torrent_data:/data
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=3)\" || exit 1"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  player:
+    image: nginx:alpine
+    ports:
+      # nginx:alpine listens on 80 internally; the host-facing port is 8080.
+      - "8080:80"
+    volumes:
+      - ./apps/player:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:80/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  torrent_data:

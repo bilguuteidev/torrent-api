@@ -1,0 +1,437 @@
+/*
+  Hand-written styles for the media player. Dark theme by default; no
+  framework, no build step. Custom properties make the palette easy to
+  audit and keep contrast ratios intentional (see comments below).
+*/
+
+:root {
+  --bg: #0b0d12;
+  --bg-raised: #12151c;
+  --bg-card: #171b24;
+  --bg-card-hover: #1f2430;
+  --border: #2a2f3a;
+  --border-strong: #3a4150;
+  --text: #eef0f4;
+  --text-muted: #a7adba;
+  --text-faint: #767c8a;
+  --accent: #6ea8fe;
+  --accent-strong: #8fbcff;
+  --accent-contrast: #05111f;
+  --danger: #ff8080;
+  --danger-bg: #2a1414;
+  --success: #7ee2a8;
+  --focus-ring: #ffd166;
+  --radius: 10px;
+  --max-width: 72rem;
+  --transition-fast: 120ms ease;
+}
+
+/* Contrast check (informal): --text on --bg ≈ 16:1, --text-muted on --bg ≈
+   7.5:1, --accent on --bg ≈ 6:1, --accent-contrast on --accent ≈ 9:1. All
+   comfortably clear AA (4.5:1) for body text. */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  line-height: 1.5;
+  min-height: 100vh;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  padding: 0.5rem 1rem;
+  z-index: 100;
+  border-radius: 0 0 var(--radius) 0;
+}
+
+.skip-link:focus {
+  left: 0;
+}
+
+a,
+button,
+input,
+[tabindex] {
+  outline-color: var(--focus-ring);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.app-header {
+  padding: 1.5rem 1.25rem 1rem;
+  max-width: var(--max-width);
+  margin: 0 auto;
+}
+
+.app-title {
+  margin: 0;
+  font-size: 1.5rem;
+  letter-spacing: 0.01em;
+}
+
+.app-subtitle {
+  margin: 0.25rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+main {
+  max-width: var(--max-width);
+  margin: 0 auto;
+  padding: 0 1.25rem 3rem;
+}
+
+.screen[hidden] {
+  display: none;
+}
+
+/* Search */
+
+.search-form {
+  margin: 1rem 0 1.5rem;
+}
+
+.search-label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+
+.search-row {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+#search-input {
+  flex: 1 1 20rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 1rem;
+}
+
+#search-input::placeholder {
+  color: var(--text-faint);
+}
+
+.search-row button,
+.back-button,
+.primary-button {
+  padding: 0.65rem 1.2rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+  transition: background var(--transition-fast), transform var(--transition-fast);
+}
+
+.search-row button:hover,
+.primary-button:hover {
+  background: var(--accent-strong);
+}
+
+.search-row button:active,
+.primary-button:active {
+  transform: translateY(1px);
+}
+
+.back-button {
+  background: transparent;
+  color: var(--text-muted);
+  border-color: var(--border);
+  margin-bottom: 1rem;
+}
+
+.back-button:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.status-region {
+  min-height: 1.5rem;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+  margin: 0.5rem 0 1rem;
+}
+
+.status-region[data-tone="error"] {
+  color: var(--danger);
+}
+
+.status-region[data-tone="success"] {
+  color: var(--success);
+}
+
+.results-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+  gap: 1.25rem;
+}
+
+.result-card {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  width: 100%;
+  border-radius: var(--radius);
+}
+
+.result-card-button {
+  display: block;
+  width: 100%;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  color: var(--text);
+  text-align: left;
+  padding: 0;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.result-card-button:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+}
+
+.result-poster {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  background: var(--bg-raised);
+  display: block;
+}
+
+.result-poster-fallback {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  background: var(--bg-raised);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+  font-size: 0.85rem;
+  text-align: center;
+  padding: 0.5rem;
+}
+
+.result-meta {
+  padding: 0.6rem 0.7rem 0.8rem;
+}
+
+.result-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.result-year {
+  margin: 0.2rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+/* Detail */
+
+.detail-content {
+  display: grid;
+  grid-template-columns: minmax(0, 14rem) 1fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+
+@media (max-width: 40rem) {
+  .detail-content {
+    grid-template-columns: 1fr;
+  }
+}
+
+.detail-poster {
+  width: 100%;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  display: block;
+}
+
+.detail-title {
+  margin: 0 0 0.25rem;
+  font-size: 1.4rem;
+}
+
+.detail-subtitle {
+  color: var(--text-muted);
+  margin: 0 0 0.75rem;
+}
+
+.detail-overview {
+  margin: 0 0 1rem;
+  max-width: 42rem;
+}
+
+.detail-genres {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0;
+  margin: 0 0 1rem;
+}
+
+.detail-genres li {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.2rem 0.7rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+fieldset.picker {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.75rem 1rem 1rem;
+  margin: 0 0 1rem;
+  max-width: 28rem;
+}
+
+fieldset.picker legend {
+  padding: 0 0.4rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.picker select {
+  width: 100%;
+  padding: 0.55rem 0.6rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 0.95rem;
+}
+
+.primary-button {
+  margin-top: 0.5rem;
+}
+
+.primary-button:disabled {
+  background: var(--border);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+/* Playback */
+
+.video-wrap {
+  background: #000;
+  border-radius: var(--radius);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+#video {
+  width: 100%;
+  max-height: 70vh;
+  display: block;
+  background: #000;
+}
+
+.progress-panel {
+  margin-top: 1rem;
+}
+
+.progress-bar {
+  height: 0.6rem;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 200ms ease;
+}
+
+.progress-label {
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+/* Footer */
+
+.app-footer {
+  max-width: var(--max-width);
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 2.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.attribution {
+  color: var(--text-faint);
+  font-size: 0.8rem;
+  margin: 0;
+}
+
+@media (prefers-color-scheme: light) {
+  /* The app is deliberately dark-only; the video/media context benefits
+     from a dark surface regardless of OS theme, so no light overrides are
+     defined here on purpose. */
+}
