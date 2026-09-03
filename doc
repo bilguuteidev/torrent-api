@@ -1,0 +1,251 @@
+ Here is a beginner-friendly Postman guide using the backend address currently shown in the project:
+
+  http://10.10.10.44:10003
+
+  This is a private network address. It will work only if you are connected to the backend team’s office network or VPN.
+
+  ## 1. Get information from the backend team
+
+  Before testing, ask them:
+
+  Is http://10.10.10.44:10003 the correct development backend URL?
+
+  Can you give me:
+  1. A test x-user-id
+  2. A valid receipt image
+  3. A campaignId, if it is required
+  4. Swagger documentation or a Postman collection
+
+  You can continue without campaignId because the current frontend treats it as optional.
+
+  ## 2. Open Postman
+
+  Install and open the Postman desktop application.
+
+  Create a collection:
+
+  1. Click Collections in the left sidebar.
+  2. Click the + button.
+  3. Select Blank collection.
+  4. Name it:
+
+  OCR Mini App
+
+  Collections are simply folders for organizing API requests.
+
+  ## 3. Create the receipt upload request
+
+  1. Open your OCR Mini App collection.
+  2. Click Add a request.
+  3. Name it:
+
+  Submit Receipt
+
+  4. Change the request method from GET to POST.
+  5. Enter this URL:
+
+  http://10.10.10.44:10003/api/v1/receipts
+
+  Your request should now:
+
+  POST http://10.10.10.44:10003/api/v1/receipts
+
+  ## 4. Add the user header
+
+  Click the Headers tab.
+
+  Add this row:
+
+   Key          Value
+  ━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   x-user-id    Test ID supplied by the backend team
+
+  For example:
+
+  x-user-id: frontend-test-user
+
+  Ask the backend team for the correct value. If they say the header is optional in development, you can test without it.
+
+  Do not add about the automatically headers that Postman automatically generates.
+
+  ## 5. Attach a receipt image
+
+  1. Click the Body tab.
+  2. Select form-data.
+  3. Add a row with the key:
+
+  file
+
+  4. On the right side of that row, change the type from Text to File.
+  5. Click Select Files.
+  6. Choose a receipt image from your computer.
+
+  It should look like:
+
+   Key     Type    Value
+  ━━━━━━  ━━━━━━  ━━━━━━━━━━━━━
+   file    File    receipt.jpg
+
+  If the backend team gives you a campaign ID, add another row:
+
+   Key           Type    Value
+  ━━━━━━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━
+   campaignId    Text    ID supplied by backend
+
+  Do not manually add this header:
+
+  Content-Type: multipart/form-data
+
+  Postman will generate the correct Content-Type and boundary automatically.
+
+  ## 6. Send the image
+
+  Click the blue Send button.
+
+  A successful response should be similar to:
+
+  {
+    "receiptId": "123456",
+    "status": "RECEIVED"
+  }
+
+  The HTTP status near the response should probably be:
+
+  202 Accepted
+
+  Copy the receiptId. You need it for the next request.
+
+  If you receive a different structure, send it to the backend team and ask whether that is the current API contract.
+
+  ## 7. Create the status request
+
+  Create another request in the same collection:
+
+  1. Click Add request.
+  2. Name it:
+
+  GetReceiptStatus
+
+  3. Keep the method as GET.
+  4. Enter the following URL, replacing the last part with your receipt ID:
+
+  http://10.10.10.44:10003/api/v1/receipts/123456
+
+  For example, if the returned ID is abc-789:
+
+  GET http://10.10.10.44:10003/api/v1/receipts/abc-789
+
+  Add the same header:
+
+   Key          Value
+  ━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━
+   x-user-id    Same test user ID
+
+  There is no request body for this GET request.
+
+  ## 8. Poll until processing finishes
+
+  Click Send.
+
+  At first, you may get:
+
+  {
+    "receiptId": "123456",
+    "status": "RECEIVED"
+  }
+
+  or:
+
+  {
+    "receiptId": "123456",
+    "status": "PROCESSING"
+  }
+
+  Wait two seconds and click Send again. Continue until you receive a final status.
+
+  Successful:
+
+  {
+    "receiptId": "123456",
+    "status": "SUCCESS",
+    "imageKey": "some-image-key"
+  }
+
+  Rejected:
+
+  {
+    "receiptId": "123456",
+    "status": "REJECTED",
+    "error": {
+      "code": "RECEIPT_NOT_DETECTED",
+      "message": "Receipt was not detected"
+    }
+  }
+
+  Other possible final statuses are:
+
+  MANUAL_REVIEW
+  FAILED
+
+  ## 9. What the result tells you
+
+  If both Postman requests work:
+
+  POST image → receiptId
+  GET receiptId → final status
+
+  then the backend API is working, and you can integrate it with the frontend.
+
+  If Postman works but the frontend does not, the problem is probably in:
+
+  - Frontend configuration
+  - Next.js proxy routes
+  - Request or response handling
+
+  If Postman also fails, contact the backend team because the problem is likely the backend address, VPN/network, API contract, or authentication.
+
+  ## Common Postman errors
+
+  ### Could not send request or ETIMEDOUT
+
+  Your computer cannot reach the server.
+
+  Check:
+
+  - Are you connected to the office network?
+  - Is VPN required?
+  - Is the backend running?
+  - Is the IP address correct?
+  - Is port 10003 accessible?
+
+  ### ECONNREFUSED
+
+  The address exists, but no backend service is listening on that port. Ask the backend team whether the service is running.
+
+  ### 400 Bad Request
+
+  Check that:
+
+  - Body type is form-data.
+  - The field name is exactly file.
+  - Its type is File, not Text.
+  - You selected an actual image.
+
+  ### 401 Unauthorized or 403 Forbidden
+
+  The backend requires valid authentication or a valid x-user-id. Ask the backend team what value to use.
+
+  ### 404 Not Found
+
+  Check the URL carefully:
+
+  /api/v1/receipts
+
+  For the status request, include the receipt ID:
+
+  /api/v1/receipts/{receiptId}
+
+  ### 413 Payload Too Large
+
+  Choose a smaller image. The frontend normally compresses images before uploading them, but Postman sends the original file unchanged.
+ 
